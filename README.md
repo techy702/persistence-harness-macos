@@ -1,5 +1,7 @@
 # Persistence Harness for Windows
 
+macOS port of [bricehoehn/persistence-harness](https://github.com/bricehoehn/persistence-harness), licensed under Apache 2.0. Runs under launchd with oMLX in a locked-down sandbox user, no VM.
+
 A program that lets an AI model go on by itself, with a memory of what it does. The
 model runs on your own PC. You can also use a cloud model, with a key of your own,
 with your ChatGPT plan or through your own Claude Code. You can write to it, watch
