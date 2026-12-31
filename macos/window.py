@@ -36,7 +36,7 @@ def main() -> int:
 
     window.print = capture
     return window.main(
-        ["--life", str(LIFE), "--port", "8770", "--owner-checkpoints", str(checkpoints)],
+        ["--life", str(LIFE), "--port", "47631", "--owner-checkpoints", str(checkpoints)],
         checkpoint_backend=checkpoint,
     )
 

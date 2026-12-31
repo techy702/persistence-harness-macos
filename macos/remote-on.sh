@@ -33,7 +33,7 @@ CODE="$("$PYTHON" "$ROOT/macos/remote_entry.py" --new-code)"
 printf '%s\n' "$CODE" > "$REMOTE/code"
 
 nohup "$PYTHON" "$ROOT/macos/remote_entry.py" \
-  --ui-port 8770 --token-file "$SUPPORT/window.token" --host "$HOST" --login "$LOGIN" \
+  --ui-port 47631 --token-file "$SUPPORT/window.token" --host "$HOST" --login "$LOGIN" \
   --code-file "$REMOTE/code" --allowed "$REMOTE/allowed.json" --pid-file "$REMOTE/entry.pid" \
   >"$SUPPORT/logs/remote.log" 2>&1 &
 for _ in {1..50}; do
