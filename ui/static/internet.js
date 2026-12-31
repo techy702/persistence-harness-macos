@@ -1,16 +1,22 @@
-// The internet of the run's own computer, on or off, on the page of the run (/api/internet).
+// The internet of the run's own computer, or of its sandbox on a Mac, on or off, on the page of the run (/api/internet).
 "use strict";
 
+const INTERNET_ABOUT = {
+  vm: ["the internet of its computer", "Off cuts at once what is open: a download in its computer breaks off. It can be switched at any time, also while the run works or is stopped."],
+  sandbox: ["the internet of this run", "It is for the commands the model runs in its sandbox on this Mac, not for the Mac itself. Off cuts at once what is open: a download the model began breaks off. It can be switched at any time, also while the run works or is stopped."],
+};
+
 // "Not confirmed" after switching off counts as open, so it is said as a warning and never shown as off.
-function internetRow() {
+function internetRow(world = "vm") {
   const words = el("div", { id: "internet-words", class: "small muted", role: "status" });
   const toggle = el("input", { id: "run-internet", type: "checkbox", role: "switch", disabled: true, onchange: () => change(toggle.checked) });
   const row = el("div", { class: "setting run-row", id: "row-internet" }, el("span", { class: "with-info" }, el("label", { for: toggle.id, text: "Internet" }),
-    infoButton("the internet of its computer", "Off cuts at once what is open: a download in its computer breaks off. It can be switched at any time, also while the run works or is stopped.")), toggle, words);
+    infoButton(...INTERNET_ABOUT[world])), toggle, words);
   let asked = 0;
   function show(now) {
     row.hidden = now.has === false;
-    toggle.checked = now.on === true;
+    // (on a Mac the switch itself stands at on, too, while that is so)
+    toggle.checked = now.on === true || (world === "sandbox" && now.state === "not confirmed");
     toggle.disabled = now.state === "switching";
     say(now.words, now.state === "not confirmed");
     clearTimeout(asked);

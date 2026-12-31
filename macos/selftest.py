@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -157,6 +158,8 @@ def main() -> int:
     _check_planted_links()
     _check_switch_cuts()
     _check_switch_carried()
+    _check_switch_route()
+    _check_internet_row()
     _check_remote_entry()
 
     if sys.platform == "darwin":
@@ -400,6 +403,67 @@ def _check_switch_carried() -> None:
     internet_switch.choice_file(life).write_text("broken", encoding="utf-8")
     sandbox_world.carry_internet(life)
     check("a choice that cannot be read is off", on() is False)
+
+
+def _check_switch_route() -> None:
+    """GET and POST /api/internet of a sandbox run, stopped, working, and with a proxy that does not answer."""
+    import json
+    from types import SimpleNamespace
+
+    from harness import internet_switch
+    from harness.sandbox_paths import internet_file, proxy_answer, proxy_record
+    from ui import internet
+
+    run = Path(tempfile.mkdtemp())
+    life = SimpleNamespace(mode=SimpleNamespace(live=True),
+                           s=SimpleNamespace(world="sandbox", data_dir=run / "data"))
+    (run / "data" / "control").mkdir(parents=True)
+    stands = lambda now: (now["has"], now["state"], now["on"], now["carried"])
+    check("a stopped sandbox run has the internet switch", stands(internet.read(life)) == (True, "on", True, False))
+    check("it can be switched off while stopped",
+          stands(internet.change(life, {"on": False})) == (True, "off", False, False))
+    internet.change(life, {"on": True})
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "macos" / "egress_proxy.py"), "--port", "0",
+         "--switch", str(internet_file(run)), "--parent", str(os.getpid()), "--record", str(proxy_record(run))])
+    try:
+        for _ in range(50):
+            if proxy_answer(run).is_file():
+                break
+            time.sleep(0.1)
+        off = internet.change(life, {"on": False})
+        check("it can be switched off while the run works", stands(off) == (True, "off", False, True), str(off))
+        os.kill(proc.pid, signal.SIGSTOP)                    # (a proxy that no longer answers)
+        said = json.loads(proxy_answer(run).read_text(encoding="utf-8"))
+        proxy_answer(run).write_text(json.dumps({**said, "id": "older"}), encoding="utf-8")
+        settle, internet_switch.SETTLE_SECONDS = internet_switch.SETTLE_SECONDS, 0
+        try:
+            late = internet.read(life)
+        finally:
+            internet_switch.SETTLE_SECONDS = settle
+        check("an off the proxy did not confirm is not said to be off",
+              late["state"] == "not confirmed" and "still on" in late["words"], str(late))
+        check("the words for a sandbox name no computer", "computer" not in off["words"] + late["words"])
+    finally:
+        os.kill(proc.pid, signal.SIGCONT)
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def _check_internet_row() -> None:
+    """The row "Internet" on the page (macos/internet_row_test.js), where Node is installed."""
+    import shutil
+
+    node = shutil.which("node")
+    if not node:
+        print("note  the row \"Internet\" on the page was not checked: Node is not installed")
+        return
+    done = subprocess.run([node, str(ROOT / "macos" / "internet_row_test.js")],
+                          capture_output=True, text=True, timeout=30)
+    for line in done.stdout.splitlines():
+        good, _, name = line.partition(" ")
+        check(name.strip(), good == "ok")
+    check("the checks of the row ran to their end", done.returncode == 0, done.stderr.strip())
 
 
 def _check_remote_entry() -> None:

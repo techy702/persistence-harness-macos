@@ -11,6 +11,22 @@ from harness.power import VmPaths
 from .life import WindowError
 
 
+# A sandbox is no computer of its own: the words of harness/internet_switch.py that name one, without it.
+_UNREADABLE = (
+    "Whether the internet of this run is on or off could not be read. The model's commands get no "
+    "connection at the next start until you choose again."
+)
+_OFF = "The internet is off. The model's commands have no connection until you switch it on."
+_UNCONFIRMED_OFF = (
+    "It is not confirmed that the internet is off, so take it as still on. To be sure, stop the "
+    "run. After the next start the switch holds."
+)
+_UNCONFIRMED_ON = (
+    "It is not confirmed that the internet is on again. If it stays so, stop the run and start it "
+    "again."
+)
+
+
 def _sandbox_state(run) -> dict:
     """How it stands as the proxy itself says, not only as it was chosen."""
     from harness import sandbox_world
@@ -19,7 +35,7 @@ def _sandbox_state(run) -> dict:
         choice = internet_switch.wanted(run)
     except ValueError:
         return internet_switch.State(
-            "not confirmed", False, None, False, internet_switch._UNREADABLE).as_dict()
+            "not confirmed", False, None, False, _UNREADABLE).as_dict()
     since = choice.changes[-1][0] if choice.changes else None
 
     def said(state: str, carried: bool, words: str) -> dict:
@@ -30,13 +46,13 @@ def _sandbox_state(run) -> dict:
         words = "" if choice.on else internet_switch._FROM_NEXT
         return said("on" if choice.on else "off", False, words)
     if sandbox_world.proxy_carried(run) == (choice.on, choice.id):
-        return said("on" if choice.on else "off", True, "" if choice.on else internet_switch._OFF)
+        return said("on" if choice.on else "off", True, "" if choice.on else _OFF)
     with suppress(OSError, internet_switch.SwitchError):
         sandbox_world.carry_internet(run)
     if since is not None and 0 <= time.time() - since < internet_switch.SETTLE_SECONDS:
         word = internet_switch._said(choice.on)
         return said("switching", False, internet_switch._WAITS.format(word))
-    return said("not confirmed", False, internet_switch._unconfirmed(choice.on))
+    return said("not confirmed", False, _UNCONFIRMED_ON if choice.on else _UNCONFIRMED_OFF)
 
 
 def _sandbox_switch(run, on: bool) -> dict:

@@ -457,10 +457,11 @@ function commandsRow() {
     infoButton("commands with /", "In the box to write in, a text that begins with / is a command for the program, such as /stop. The model never sees it. Off: / is a letter like any other. It holds for this device, in every run.")), toggle);
 }
 
-// The plain viewer's page of its one run: what can be set while it is looked at.
+// The plain viewer's page of its one run: what can be set while it is looked at. It is the window on a Mac, where a run
+// has a sandbox and no computer of its own.
 function onlyRun() {
   const points = checkpointsEnabled() && checkpointRows();
-  managementPage(el("section", { id: "run-page", class: "wide-page" }, S.observation && watchNodes(), commandsRow(), points && points.schedule, points && points.load, ...openRunParts()));
+  managementPage(el("section", { id: "run-page", class: "wide-page" }, S.info.live && S.info.world === "sandbox" && internetRow("sandbox"), S.observation && watchNodes(), commandsRow(), points && points.schedule, points && points.load, ...openRunParts()));
 }
 
 // Of the open run only: its backups and the messages with a chosen time.
