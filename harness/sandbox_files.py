@@ -6,12 +6,16 @@ life's own workspace folder. A path that leaves that folder is refused.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import shutil
-from pathlib import Path
+import stat
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
 
 from .guest_files import GuestRefused, GuestUnavailable
+from .world.files import open_real_file, open_real_folder
 
 STAGE = "incoming-files"
 
@@ -22,54 +26,58 @@ class SandboxGuest:
         self.home = home
         self.stage_root = self.root / STAGE
 
+    # The model can change everything below the workspace at any moment, and this runs as the
+    # owner. So each folder is opened first, with no link followed, and files are made, read
+    # and moved through the opened folder. A link in the way is a refusal.
+
     def begin(self, key: str, keep, stop=None):
         self.clear(keep)
-        folder = self._stage(key)
-        folder.mkdir(parents=True, exist_ok=True)
         have = {}
-        for piece in folder.glob("*.part"):
-            if piece.stem.isdigit():
-                have[int(piece.stem)] = piece.stat().st_size
+        with self._staged(key, make=True) as stage:
+            for name in os.listdir(stage):
+                number, dot, rest = name.partition(".")
+                if dot and rest == "part" and number.isdigit():
+                    info = os.stat(name, dir_fd=stage, follow_symlinks=False)
+                    if _ordinary(info):
+                        have[int(number)] = info.st_size
         free = shutil.disk_usage(self.root).free
         return free, have, set()
 
     def put(self, key: str, pieces, size: int, stop=None) -> None:
-        folder = self._stage(key)
-        folder.mkdir(parents=True, exist_ok=True)
-        for number, at, length, blocks in pieces:
-            path = folder / f"{number}.part"
-            with path.open("r+b" if path.exists() else "wb") as out:
-                out.truncate(at)
-                out.seek(at)
-                written = 0
-                for block in blocks:
-                    out.write(block)
-                    written += len(block)
-                if written != length:
-                    raise GuestUnavailable("a piece did not come whole")
+        with self._staged(key, make=True) as stage:
+            for number, at, length, blocks in pieces:
+                with _part(stage, f"{int(number)}.part") as out:
+                    out.truncate(at)
+                    out.seek(at)
+                    written = 0
+                    for block in blocks:
+                        out.write(block)
+                        written += len(block)
+                    if written != length:
+                        raise GuestUnavailable("a piece did not come whole")
 
     def check(self, key: str, files: list[dict], size: int, stop=None):
-        folder = self._stage(key)
         bad = []
-        for one in files:
-            path = folder / f"{one['n']}.part"
-            if not path.is_file():
-                bad.append(one["n"])
-                continue
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            if digest != one.get("sha256"):
-                bad.append(one["n"])
-        if not bad:
+        with self._staged(key, make=True) as stage:
             for one in files:
-                named = folder / one["path"]
-                named.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(folder / f"{one['n']}.part", named)
+                try:
+                    with open(open_real_file(stage, f"{int(one['n'])}.part"), "rb") as part:
+                        digest = hashlib.file_digest(part, "sha256").hexdigest()
+                except OSError:
+                    bad.append(one["n"])
+                    continue
+                if digest != one.get("sha256"):
+                    bad.append(one["n"])
+            if not bad:
+                for one in files:
+                    *above, name = PurePosixPath(one["path"]).parts
+                    with self._opened((STAGE, key, *above), make=True) as folder:
+                        os.replace(f"{int(one['n'])}.part", name, src_dir_fd=stage, dst_dir_fd=folder)
         return bad, {}
 
     def plan(self, key: str, into: str, names: list[str], stop=None) -> list[str]:
-        folder = self._place(into)
-        folder.mkdir(parents=True, exist_ok=True)
-        taken = {path.name for path in folder.iterdir()} if folder.is_dir() else set()
+        with self._opened(self._parts(into), make=True) as folder:
+            taken = set(os.listdir(folder))
         found = []
         for name in names:
             chosen = name
@@ -83,49 +91,116 @@ class SandboxGuest:
         return found
 
     def land(self, key: str, into: str, moves: list[tuple[str, str]], stop=None) -> bool:
-        folder = self._stage(key)
-        dest = self._place(into)
-        dest.mkdir(parents=True, exist_ok=True)
-        for source, name in moves:
-            target = dest / Path(name).name
-            if target.exists():
-                return False
-            staged = folder / source
-            if not staged.exists():
-                raise GuestRefused("lost")
-            os.replace(staged, target)
+        with self._staged(key, make=True) as stage, self._opened(self._parts(into), make=True) as dest:
+            for source, name in moves:
+                target = Path(name).name
+                if _there(dest, target):
+                    return False
+                if "/" in source or source in ("", ".", ".."):
+                    raise GuestRefused("place")
+                if not _there(stage, source):
+                    raise GuestRefused("lost")
+                os.replace(source, target, src_dir_fd=stage, dst_dir_fd=dest)
         return True
 
     def clear(self, keep) -> None:
+        """Everything staged but `keep` goes. The model can write here, so nothing is
+        deleted through a link: one in place of the staging folder is itself removed."""
         kept = set(keep)
-        if not self.stage_root.is_dir():
+        try:
+            root = open_real_folder(self.root)
+        except OSError:
             return
-        for folder in self.stage_root.iterdir():
-            if folder.name not in kept:
-                shutil.rmtree(folder, ignore_errors=True)
+        try:
+            try:
+                stage = open_real_folder(self.root, (STAGE,))
+            except FileNotFoundError:
+                return
+            except OSError:
+                try:
+                    os.unlink(STAGE, dir_fd=root)
+                except OSError:
+                    pass
+                return
+            try:
+                for name in os.listdir(stage):
+                    if name not in kept:
+                        shutil.rmtree(name, ignore_errors=True, dir_fd=stage)
+            finally:
+                os.close(stage)
+        finally:
+            os.close(root)
 
     def drop(self, key: str) -> None:
-        shutil.rmtree(self._stage(key), ignore_errors=True)
+        self._stage(key)
+        self._remove((STAGE,), key)
+
+    def _remove(self, parents: tuple[str, ...], name: str) -> None:
+        """Delete one folder of the workspace, never through a link."""
+        try:
+            folder = open_real_folder(self.root, parents)
+        except OSError:
+            return
+        try:
+            shutil.rmtree(name, ignore_errors=True, dir_fd=folder)
+        finally:
+            os.close(folder)
 
     def fetch(self, path: str, file, most: int) -> tuple[int, str]:
-        local = self._place(path)
-        if not local.is_file() or local.is_symlink():
+        parts = self._parts(path)
+        if not parts:
             raise GuestRefused("missing")
-        data = local.read_bytes()
+        try:
+            with self._opened(parts[:-1]) as folder:
+                with open(open_real_file(folder, parts[-1]), "rb") as found:
+                    size = os.fstat(found.fileno()).st_size
+                    data = found.read(most + 1)
+        except OSError as error:
+            raise GuestRefused("missing") from error
         if len(data) > most:
-            raise GuestRefused("large", len(data))
+            raise GuestRefused("large", max(size, len(data)))
         file.write(data)
         return len(data), hashlib.sha256(data).hexdigest()
 
     def beside(self, folder: str, most: int) -> list[str]:
-        local = self._place(folder)
-        if not local.is_dir():
+        try:
+            with self._opened(self._parts(folder)) as held, os.scandir(held) as entries:
+                names = sorted(one.name for one in entries if one.is_file(follow_symlinks=False))
+        except OSError:
             return []
-        names = sorted(path.name for path in local.iterdir() if path.is_file() and not path.is_symlink())
         return names[: most + 1]
 
     def forget(self, folder: str) -> None:
-        shutil.rmtree(self._place(folder), ignore_errors=True)
+        local = self._place(folder)
+        self._remove(self._inside(local.parent), local.name)
+
+    @contextmanager
+    def _opened(self, parts: tuple[str, ...], make: bool = False):
+        """The folder `parts` below the workspace, open. A link in the way is refused."""
+        try:
+            folder = open_real_folder(self.root, parts, make=make)
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR, errno.EINVAL):
+                raise GuestRefused("place") from error
+            raise
+        try:
+            yield folder
+        finally:
+            os.close(folder)
+
+    def _staged(self, key: str, make: bool = False):
+        self._stage(key)
+        return self._opened((STAGE, key), make=make)
+
+    def _parts(self, path: str) -> tuple[str, ...]:
+        return self._inside(self._place(path))
+
+    def _inside(self, local: Path) -> tuple[str, ...]:
+        """Where `local` really is below the workspace. Links that stay inside it are fine."""
+        try:
+            return local.resolve().relative_to(self.root.resolve()).parts
+        except (ValueError, OSError, RuntimeError) as error:
+            raise GuestRefused("place") from error
 
     def _stage(self, key: str) -> Path:
         if not key or "/" in key or key in (".", ".."):
@@ -150,3 +225,34 @@ class SandboxGuest:
         if resolved != resolved_root and resolved_root not in resolved.parents:
             raise GuestRefused("place")
         return local
+
+
+def _ordinary(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _there(folder: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _part(folder: int, name: str):
+    """A part of a file for writing: made new, or gone on with when it is an ordinary file with
+    this one name. Nothing is cut or written before that is known of what was opened."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(name, flags, 0o666, dir_fd=folder)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            raise GuestRefused("place") from error
+        raise
+    try:
+        if not _ordinary(os.fstat(fd)):
+            raise GuestRefused("place")
+        return open(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise

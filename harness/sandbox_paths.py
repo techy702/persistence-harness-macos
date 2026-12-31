@@ -34,6 +34,11 @@ def proxy_record(life: Path) -> Path:
     return root(life) / "run" / "proxy.pid"
 
 
+def proxy_answer(life: Path) -> Path:
+    """Which choice of the internet switch the proxy has carried out (macos/egress_proxy.py)."""
+    return root(life) / "run" / "proxy-switch.json"
+
+
 def support() -> Path:
     if os.uname().sysname == "Darwin":
         return Path.home() / "Library" / "Application Support" / "Persistence Harness"

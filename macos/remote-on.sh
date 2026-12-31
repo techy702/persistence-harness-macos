@@ -17,18 +17,39 @@ if [[ ! -f "$SUPPORT/window.token" ]]; then
   exit 1
 fi
 
-HOST="$("$TAILSCALE" status --json | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')"
-CODE="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
-mkdir -p "$SUPPORT/remote"
-printf '%s\n' "$CODE" > "$SUPPORT/remote/code"
-chmod 600 "$SUPPORT/remote/code"
-echo "[]" > "$SUPPORT/remote/allowed.json"
+WHO="$("$TAILSCALE" status --json | "$PYTHON" "$ROOT/macos/remote_entry.py" --who)"
+read -r HOST LOGIN <<<"$WHO"
 
-"$TAILSCALE" serve --bg --https=443 "http://127.0.0.1:47630"
+# The devices and the code of an entry that runs live in its memory, so it is ended first.
+end_remote_entry
+umask 077
+mkdir -p "$REMOTE" "$SUPPORT/logs"
+chmod 700 "$REMOTE"
+if [[ "${1:-}" != "--add" || ! -f "$REMOTE/allowed.json" ]]; then
+  echo "[]" > "$REMOTE/allowed.json"
+fi
+chmod 600 "$REMOTE/allowed.json"
+CODE="$("$PYTHON" "$ROOT/macos/remote_entry.py" --new-code)"
+printf '%s\n' "$CODE" > "$REMOTE/code"
+
 nohup "$PYTHON" "$ROOT/macos/remote_entry.py" \
-  --ui-port 8770 --token-file "$SUPPORT/window.token" --host "$HOST" \
-  --code-file "$SUPPORT/remote/code" --allowed "$SUPPORT/remote/allowed.json" \
+  --ui-port 8770 --token-file "$SUPPORT/window.token" --host "$HOST" --login "$LOGIN" \
+  --code-file "$REMOTE/code" --allowed "$REMOTE/allowed.json" --pid-file "$REMOTE/entry.pid" \
   >"$SUPPORT/logs/remote.log" 2>&1 &
-echo $! > "$SUPPORT/remote/entry.pid"
-echo "On the other device, open https://$HOST/?code=$CODE"
-echo "The code is also in $SUPPORT/remote/code. Stop this with macos/remote-off.sh."
+for _ in {1..50}; do
+  [[ -f "$REMOTE/entry.pid" ]] && break
+  sleep 0.1
+done
+if [[ ! -f "$REMOTE/entry.pid" ]]; then
+  echo "The remote entry did not start. See $SUPPORT/logs/remote.log" >&2
+  exit 1
+fi
+if ! "$TAILSCALE" serve --bg --https=443 "http://127.0.0.1:$REMOTE_PORT"; then
+  end_remote_entry || true
+  echo "Tailscale Serve could not be switched on, so remote access stays off." >&2
+  exit 1
+fi
+echo "On the other device, signed in to Tailscale as you, open https://$HOST/"
+echo "and type this code: $CODE"
+echo "It works once, for 10 minutes. For one more device, run macos/remote-on.sh --add."
+echo "Without --add, every device allowed before is taken out. Stop this with macos/remote-off.sh."

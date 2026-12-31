@@ -2,8 +2,11 @@
 
 Public unicast IPv4 may pass. Loopback, private, link-local, Tailscale (100.64.0.0/10),
 multicast, reserved, 25.0.0.0/8, port 25, IPv6, and this Mac's own addresses are refused.
-The owner's internet switch is internet.json in the sandbox folder. The Windows proxy is
-not changed and is not started here.
+The owner's internet switch is internet.json in the sandbox folder. It is read before each
+request, again before anything is looked up, dialled or passed on, and a watcher cuts every
+open connection as soon as it goes off. A switch that is missing or cannot be read is off.
+What the proxy has carried out is written beside its record, and the page reads that.
+The Windows proxy is not changed and is not started here.
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ sys.path.insert(0, str(ROOT))
 from vm.egress_proxy import ALWAYS_BLOCKED, BLOCKED_PORTS, PUBLIC_DNS  # noqa: E402
 
 HOST = "127.0.0.1"
+HEAD_SECONDS = 20.0
+WATCH_SECONDS = 0.25
 
 
 def refused_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, own: set) -> str:
@@ -151,19 +156,24 @@ class Switch:
     def __init__(self, path: Path):
         self.path = path
 
-    def on(self) -> bool:
+    def read(self) -> tuple[bool, str]:
+        """(on, the id of the owner's choice). Missing or unreadable is off."""
         try:
             said = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return True
-        except (OSError, ValueError):
-            return False
-        return said.get("on") is True
+            return said.get("on") is True, str(said.get("id", ""))
+        except (OSError, ValueError, AttributeError):
+            return False, ""
+
+    def on(self) -> bool:
+        return self.read()[0]
 
 
 class Proxy(threading.Thread):
-    def __init__(self, port: int, switch: Switch, parent: int):
+    def __init__(self, port: int, switch: Switch, parent: int, answer: Path | None = None):
         super().__init__(daemon=True)
+        self.answer = answer
+        self._open: set[socket.socket] = set()
+        self._holding = threading.Lock()
         self.port = port
         self.switch = switch
         self.parent = parent
@@ -174,7 +184,52 @@ class Proxy(threading.Thread):
         self.sock.settimeout(1)
         self.bound = self.sock.getsockname()[1]
 
+    def _hold(self, sock: socket.socket) -> None:
+        """Put a connection where the watcher cuts it, then look at the switch: an off is seen
+        here, or by the watcher after it."""
+        with self._holding:
+            self._open.add(sock)
+        self._must_be_on()
+
+    def _let_go(self, sock: socket.socket) -> None:
+        with self._holding:
+            self._open.discard(sock)
+        sock.close()
+
+    def _must_be_on(self) -> None:
+        if not self.switch.on():
+            raise OSError("the internet is switched off")
+
+    def _cut(self) -> None:
+        with self._holding:
+            for sock in self._open:
+                with _suppress():
+                    sock.shutdown(socket.SHUT_RDWR)
+
+    def _watch(self) -> None:
+        last = None
+        while True:
+            now = self.switch.read()
+            # Another id with the switch on: it was off and on again since the last look.
+            if not now[0] or (last is not None and now != last):
+                self._cut()
+            if now != last and self._tell(now):
+                last = now
+            time.sleep(WATCH_SECONDS)
+
+    def _tell(self, now: tuple[bool, str]) -> bool:
+        if self.answer is None:
+            return True
+        new = self.answer.with_name(self.answer.name + ".new")
+        try:
+            new.write_text(json.dumps({"on": now[0], "id": now[1], "pid": os.getpid()}), encoding="utf-8")
+            os.replace(new, self.answer)
+        except OSError:
+            return False
+        return True
+
     def run(self) -> None:
+        threading.Thread(target=self._watch, name="switch", daemon=True).start()
         while _alive(self.parent):
             try:
                 client, _ = self.sock.accept()
@@ -185,12 +240,12 @@ class Proxy(threading.Thread):
             threading.Thread(target=self._one, args=(client,), daemon=True).start()
 
     def _one(self, client: socket.socket) -> None:
-        client.settimeout(20)
+        client.settimeout(HEAD_SECONDS)
         try:
-            if not self.switch.on():
-                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                return
+            self._hold(client)
             head = _read_head(client)
+            client.settimeout(HEAD_SECONDS)
+            self._must_be_on()
             first, _, rest = head.partition(b"\r\n")
             parts = first.decode("latin1").split()
             if len(parts) < 2:
@@ -206,7 +261,7 @@ class Proxy(threading.Thread):
             with _suppress():
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
         finally:
-            client.close()
+            self._let_go(client)
 
     def _connect(self, host: str, port: int) -> socket.socket:
         if port in BLOCKED_PORTS or not 1 <= port <= 65535:
@@ -218,18 +273,30 @@ class Proxy(threading.Thread):
         why = refused_ip(ip, own_addresses())
         if why:
             raise OSError(why)
+        self._must_be_on()
         remote = socket.create_connection((str(ip), port), 15)
+        try:
+            self._hold(remote)
+        except BaseException:
+            self._let_go(remote)
+            raise
         return remote
 
     def _tunnel(self, client: socket.socket, host: str, port: int) -> None:
         remote = self._connect(host, port)
-        client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        _pipe(client, remote)
+        try:
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            _pipe(client, remote)
+        finally:
+            self._let_go(remote)
 
     def _forward(self, client, host, port, method, path, rest) -> None:
         remote = self._connect(host, port)
-        remote.sendall(f"{method} {path} HTTP/1.1\r\n".encode() + rest)
-        _pipe(client, remote)
+        try:
+            remote.sendall(f"{method} {path} HTTP/1.1\r\n".encode() + rest)
+            _pipe(client, remote)
+        finally:
+            self._let_go(remote)
 
 
 def main() -> None:
@@ -239,7 +306,8 @@ def main() -> None:
     parser.add_argument("--parent", type=int, required=True)
     parser.add_argument("--record", type=Path)
     args = parser.parse_args()
-    proxy = Proxy(args.port, Switch(args.switch), args.parent)
+    answer = args.record.with_name("proxy-switch.json") if args.record else None
+    proxy = Proxy(args.port, Switch(args.switch), args.parent, answer)
     if args.record:
         args.record.parent.mkdir(parents=True, exist_ok=True)
         args.record.write_text(json.dumps({"pid": os.getpid(), "port": proxy.bound}), encoding="utf-8")
@@ -257,8 +325,13 @@ def _alive(pid: int) -> bool:
 
 
 def _read_head(sock: socket.socket) -> bytes:
-    data = b""
+    """The whole head within HEAD_SECONDS, however slowly its bytes come."""
+    data, deadline = b"", time.monotonic() + HEAD_SECONDS
     while b"\r\n\r\n" not in data:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise OSError("the request took too long")
+        sock.settimeout(left)
         piece = sock.recv(4096)
         if not piece:
             break
@@ -291,19 +364,16 @@ def _plain(target: str, rest: bytes) -> tuple[str, int, str]:
 
 def _pipe(left: socket.socket, right: socket.socket) -> None:
     sockets = [left, right]
-    try:
-        while True:
-            ready, _, _ = select.select(sockets, [], [], 60)
-            if not ready:
-                break
-            for sock in ready:
-                other = right if sock is left else left
-                data = sock.recv(65536)
-                if not data:
-                    return
-                other.sendall(data)
-    finally:
-        right.close()
+    while True:
+        ready, _, _ = select.select(sockets, [], [], 60)
+        if not ready:
+            return
+        for sock in ready:
+            other = right if sock is left else left
+            data = sock.recv(65536)
+            if not data:
+                return
+            other.sendall(data)
 
 
 def _query(name: str) -> bytes:

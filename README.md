@@ -171,7 +171,10 @@ macos/remote-on.sh
 macos/remote-off.sh
 ```
 
-`remote-on.sh` prints a one-time address. The window itself stays on `127.0.0.1`.
+`remote-on.sh` prints an address and a code. The code works once, for 10 minutes, and only
+for a device signed in to Tailscale as you. For one more device, run
+`macos/remote-on.sh --add`; without `--add`, every device allowed before is taken out.
+The window itself stays on `127.0.0.1`.
 
 Check the sandbox limits:
 

@@ -13,11 +13,13 @@ Paths are always written the way the model sees them, for example
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
 import secrets
 import shlex
+import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Optional, Protocol
@@ -181,6 +183,52 @@ def _head_of(text: Optional[str], max_bytes: int) -> Optional[FileHead]:
     )
 
 
+# Windows has neither; there the model has no process that can change these folders.
+HOLDS_FOLDERS = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+
+
+def open_real_folder(root: Path, parts: tuple[str, ...] = (), *, make: bool = False) -> int:
+    """A descriptor of the folder `parts` below `root`, reached without following a link.
+
+    The model can put a link in place of any folder it may write to, also between a check
+    and the use of the name. What is done through this descriptor (dir_fd) stays in the
+    folder that was opened. A link on the way, `root` itself included, is an OSError.
+    The caller closes the descriptor."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    at = os.open(root, flags)
+    try:
+        for part in parts:
+            if part in ("", ".", "..") or "/" in part:
+                raise OSError(errno.EINVAL, "not the name of a folder", part)
+            if make:
+                try:
+                    os.mkdir(part, dir_fd=at)
+                except FileExistsError:
+                    pass
+            below = os.open(part, flags, dir_fd=at)
+            os.close(at)
+            at = below
+        return at
+    except BaseException:
+        os.close(at)
+        raise
+
+
+def open_real_file(folder: int, name: str) -> int:
+    """A descriptor for reading the ordinary file `name` of an opened folder. A link, a pipe,
+    a device or a file with a second name (a hard link, which may be a file from outside) is
+    an OSError. What was opened is what is looked at, so nothing can be put in between."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise OSError(errno.EPERM, "not an ordinary file with one name", name)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class FolderFiles:
     """The model's files as a plain folder on the host, for a memory-only life:
     `/memory/x` is `root/memory/x`.
@@ -204,7 +252,7 @@ class FolderFiles:
         if local is None or not local.is_file():
             return None
         try:
-            with open(local, "rb") as f:
+            with self._open(local) as f:
                 before = os.fstat(f.fileno())
                 data = f.read(MAX_READ_BYTES)
                 after = os.fstat(f.fileno())
@@ -224,6 +272,23 @@ class FolderFiles:
         except OSError as e:
             raise FilesUnavailable(f"{path} could not be read: {e}") from e
 
+    def _folder(self, local: Path) -> int:
+        """The folder _inside() found, opened with no link followed on the way."""
+        try:
+            parts = local.relative_to(os.path.realpath(self.root)).parts
+        except ValueError as e:
+            raise OSError(errno.ELOOP, "the model's folder was changed", str(self.root)) from e
+        return open_real_folder(self.root, parts)
+
+    def _open(self, local: Path):
+        if not HOLDS_FOLDERS:
+            return open(local, "rb")
+        folder = self._folder(local.parent)
+        try:
+            return open(open_real_file(folder, local.name), "rb")
+        finally:
+            os.close(folder)
+
     def head(self, path: str, max_bytes: int) -> Optional[FileHead]:
         """Preserve read failures and never report a capped host read as the whole file."""
         return _head_of(self.read(path), max_bytes)
@@ -232,6 +297,9 @@ class FolderFiles:
         local = self._inside(path)
         if local is None:
             raise FilesError(f"{path} leads outside the model's folder")
+        if HOLDS_FOLDERS:
+            self._write_held(local, path, text, original)
+            return
         tmp = local.with_name(local.name + ".tmp" if original is None else _stage_name())
         try:
             local.parent.mkdir(parents=True, exist_ok=True)
@@ -248,16 +316,52 @@ class FolderFiles:
         except OSError as e:
             raise FilesError(f"{path}: {e}") from e
 
+    def _write_held(self, local: Path, path: str, text: str, original: str | None) -> None:
+        """Write through the opened folder, so a link put on the way after _inside()
+        looked cannot lead the write out of the model's folder."""
+        try:
+            parts = local.relative_to(os.path.realpath(self.root)).parts
+            if not parts:
+                raise FilesError(f"{path} is a folder")
+            self.root.mkdir(parents=True, exist_ok=True)
+            folder = open_real_folder(self.root, parts[:-1], make=True)
+            try:
+                name = parts[-1]
+                tmp = name + ".tmp" if original is None else _stage_name()
+                if original is None:
+                    try:
+                        os.unlink(tmp, dir_fd=folder)
+                    except FileNotFoundError:
+                        pass
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+                with open(os.open(tmp, flags, 0o666, dir_fd=folder), "wb") as f:
+                    f.write(text.encode("utf-8"))
+                    f.flush()
+                    os.fsync(f.fileno())
+                if original is not None:
+                    _check_original(self, path, original)
+                os.replace(tmp, name, src_dir_fd=folder, dst_dir_fd=folder)
+            finally:
+                os.close(folder)
+        except (OSError, ValueError) as e:
+            raise FilesError(f"{path}: {e}") from e
+
     def listing(self, directory: str, suffix: str = "") -> list[FileInfo]:
         local = self._inside(directory)
         if local is None or not local.is_dir():
             return []
         out = []
         try:
-            for entry in os.scandir(local):
-                if entry.name.endswith(suffix) and entry.is_file(follow_symlinks=False):
-                    stat = entry.stat(follow_symlinks=False)
-                    out.append(FileInfo(entry.name, stat.st_mtime, stat.st_size))
+            held = self._folder(local) if HOLDS_FOLDERS else None
+            try:
+                with os.scandir(local if held is None else held) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(suffix) and entry.is_file(follow_symlinks=False):
+                            info = entry.stat(follow_symlinks=False)
+                            out.append(FileInfo(entry.name, info.st_mtime, info.st_size))
+            finally:
+                if held is not None:
+                    os.close(held)
         except FileNotFoundError:
             return []
         except OSError as e:

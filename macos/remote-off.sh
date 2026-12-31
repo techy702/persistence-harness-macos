@@ -9,8 +9,9 @@ fi
 if [[ -n "$TAILSCALE" ]]; then
   "$TAILSCALE" serve --https=443 --set-path=/ off >/dev/null 2>&1 || true
 fi
-if [[ -f "$SUPPORT/remote/entry.pid" ]]; then
-  kill "$(cat "$SUPPORT/remote/entry.pid")" >/dev/null 2>&1 || true
-  rm -f "$SUPPORT/remote/entry.pid"
+rm -f "$REMOTE/code" "$REMOTE/allowed.json"
+if ! end_remote_entry; then
+  echo "Remote access is NOT confirmed off." >&2
+  exit 1
 fi
-echo "Remote access is off."
+echo "Remote access is off. Every device has to be allowed again."

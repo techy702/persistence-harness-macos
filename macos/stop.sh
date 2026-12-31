@@ -11,4 +11,9 @@ if [[ -f "$SUPPORT/supervise.pid" ]]; then
   kill "$(cat "$SUPPORT/supervise.pid")" >/dev/null 2>&1 || true
   rm -f "$SUPPORT/supervise.pid"
 fi
+if id persistence-sandbox >/dev/null 2>&1 && pgrep -u persistence-sandbox >/dev/null; then
+  echo "The harness stopped, but processes of the model still run. To end them:" >&2
+  echo "  sudo pkill -KILL -u persistence-sandbox" >&2
+  exit 1
+fi
 echo "Stopped."

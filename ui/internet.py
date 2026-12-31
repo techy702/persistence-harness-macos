@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import json
+import time
+from contextlib import suppress
 
 from harness import internet_switch
 from harness.power import VmPaths
@@ -10,34 +11,52 @@ from harness.power import VmPaths
 from .life import WindowError
 
 
-def _sandbox_state(run, machine) -> dict:
+def _sandbox_state(run) -> dict:
+    """How it stands as the proxy itself says, not only as it was chosen."""
+    from harness import sandbox_world
+
     try:
         choice = internet_switch.wanted(run)
-        on = choice.on
-        since = choice.changes[-1][0] if choice.changes else None
     except ValueError:
-        on, since = False, None
+        return internet_switch.State(
+            "not confirmed", False, None, False, internet_switch._UNREADABLE).as_dict()
+    since = choice.changes[-1][0] if choice.changes else None
+
+    def said(state: str, carried: bool, words: str) -> dict:
+        return internet_switch.State(state, choice.on, since, carried, words).as_dict()
+
+    if not sandbox_world.proxy_runs(run):
+        # No proxy, no way out. The next start takes the choice.
+        words = "" if choice.on else internet_switch._FROM_NEXT
+        return said("on" if choice.on else "off", False, words)
+    if sandbox_world.proxy_carried(run) == (choice.on, choice.id):
+        return said("on" if choice.on else "off", True, "" if choice.on else internet_switch._OFF)
+    with suppress(OSError, internet_switch.SwitchError):
+        sandbox_world.carry_internet(run)
+    if since is not None and 0 <= time.time() - since < internet_switch.SETTLE_SECONDS:
+        word = internet_switch._said(choice.on)
+        return said("switching", False, internet_switch._WAITS.format(word))
+    return said("not confirmed", False, internet_switch._unconfirmed(choice.on))
+
+
+def _sandbox_switch(run, on: bool) -> dict:
+    from harness import sandbox_world
+
     try:
-        said = json.loads((machine / "internet.json").read_text(encoding="utf-8"))
-        carried = said.get("on") is on
-    except (OSError, ValueError):
-        carried = False
-    return {
-        "state": "on" if on else "off",
-        "on": on,
-        "since": since,
-        "carried": carried,
-        "words": "" if on else "The internet is off. Its computer has no connection until you switch it on.",
-    }
+        internet_switch.remember(run, on)
+        sandbox_world.carry_internet(run)
+    except OSError as error:
+        why = error.strerror or type(error).__name__
+        raise WindowError(internet_switch._NOT_SAVED.format(why)) from None
+    except internet_switch.SwitchError as error:
+        raise WindowError(str(error)) from None
+    until = time.monotonic() + internet_switch.ANSWER_SECONDS
+    while True:
+        now = _sandbox_state(run)
+        if now["state"] != "switching" or time.monotonic() >= until:
+            return now
+        time.sleep(0.1)
 
-
-def _sandbox_switch(run, machine, on: bool) -> dict:
-    choice = internet_switch.remember(run, on)
-    machine.mkdir(parents=True, exist_ok=True)
-    (machine / "internet.json").write_text(
-        json.dumps({"on": on, "id": choice.id, "run": ""}), encoding="utf-8"
-    )
-    return _sandbox_state(run, machine)
 
 ROUTE = "/api/internet"
 _NONE = {"has": False, "state": "on", "on": True, "since": None, "carried": False, "words": ""}
@@ -57,7 +76,7 @@ def read(life) -> dict:
     if machine is None:
         return _NONE
     if life.s.world == "sandbox":
-        return {"has": True, **_sandbox_state(run, machine)}
+        return {"has": True, **_sandbox_state(run)}
     return {"has": True, **internet_switch.state(run, machine).as_dict()}
 
 
@@ -68,7 +87,7 @@ def change(life, body: dict) -> dict:
     if body.keys() != {"on"} or type(body["on"]) is not bool:
         raise WindowError("The internet switch needs an explicit on or off choice.")
     if life.s.world == "sandbox":
-        return {"has": True, **_sandbox_switch(run, machine, body["on"])}
+        return {"has": True, **_sandbox_switch(run, body["on"])}
     try:
         found = internet_switch.switch(run, machine, body["on"])
     except internet_switch.SwitchError as error:

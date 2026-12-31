@@ -673,6 +673,7 @@ class Harness(Turnover, Replies, CloudHold, Outages, Actions, Waiting, StateKeep
 
 
         self._end_cut_runs("start")
+        self._end_sandbox_commands("start")
         background.start(self)
         self.model_state.tidy()
         posted = mailbox.post_unposted(self.s, self.store, self.archive)
@@ -1107,6 +1108,7 @@ class Harness(Turnover, Replies, CloudHold, Outages, Actions, Waiting, StateKeep
 
 
                 self._end_cut_runs("stop")
+                self._end_sandbox_commands("stop")
             clean = clean and not self.store.failed
             if clean and self.s.files_record and self._gentle_stop_only():
 
@@ -1120,6 +1122,19 @@ class Harness(Turnover, Replies, CloudHold, Outages, Actions, Waiting, StateKeep
         finally:
             self._stop_watching_pc()
             self._release_interrupts()
+
+    def _end_sandbox_commands(self, at: str) -> None:
+        """macOS: end what the model's commands left running, at a stop and, after a harness that
+        was killed or failed, before the model's first step. Never raises."""
+        if self.s.world != "sandbox":
+            return
+        try:
+            from .sandbox_world import end_commands
+
+            _, said = end_commands()
+            self._log(f"the sandbox at the {at}: {said}")
+        except Exception as e:
+            self._log(f"the sandbox at the {at} could not be cleared: {type(e).__name__}: {e}")
 
     def _end_cut_runs(self, at: str) -> None:
         """End on the model's machine the runs a stop cut off that are still recorded (world/runs.py;

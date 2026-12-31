@@ -331,6 +331,12 @@ def stop_life(s: Settings, at_once: bool = False, *, with_machine: bool = False,
     say = _stop_output(say)
 
     def stop_harness(machine):
+        try:
+            return end_harness(machine)
+        finally:
+            _end_sandbox(s, say)
+
+    def end_harness(machine):
         return _stop_life(
             s,
             at_once,
@@ -362,6 +368,20 @@ def stop_life(s: Settings, at_once: bool = False, *, with_machine: bool = False,
         raise _machine_failure(result, missing) from error
 
     return _stop_with_machine(s, vm, stop_harness, say)
+
+
+def _end_sandbox(s: Settings, say) -> None:
+    """macOS: the harness ends the model's commands itself; one ended by force, or gone before,
+    did not. Nothing is touched while the harness still runs."""
+    if s.world != "sandbox" or harness_running(s.lock_path):
+        return
+    from .sandbox_world import stop_sandbox
+
+    try:
+        ended, said = stop_sandbox(s.data_dir.parent)
+    except Exception as error:
+        ended, said = False, f"{type(error).__name__}: {error}"
+    say(f"The sandbox: {said}." if ended else f"WARNING, the sandbox was not ended: {said}")
 
 
 def _stop_with_machine(s, vm, stop_harness, say, window=None):

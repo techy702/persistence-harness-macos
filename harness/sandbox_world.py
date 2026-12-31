@@ -13,12 +13,14 @@ import json
 import re
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from .sandbox_paths import PROXY_PORT, USER, profile_file, root, screen_file, workspace
+from . import internet_switch
+from .sandbox_paths import PROXY_PORT, USER, internet_file, profile_file, proxy_answer, proxy_record, root, screen_file, workspace
 from .world.desktop import DesktopError, DesktopUnavailable
 from .world.files import FolderFiles
 from .world.shell import MAX_BYTES, ShellResult
@@ -70,17 +72,31 @@ class SandboxShell:
             return self._disk()
         argv = self._argv(self._guest_paths(command))
         try:
-            done = subprocess.run(
-                argv, cwd=self.home, capture_output=True, timeout=max(1, timeout),
-                env=_clean_env(self.home),
+            # In a group of its own, so that a time-out ends what the command started too, and
+            # not only the sudo or shell this process sees.
+            running = subprocess.Popen(
+                argv, cwd=self.home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=_clean_env(self.home), start_new_session=True,
             )
-        except subprocess.TimeoutExpired as ended:
-            output = (ended.stdout or b"") + (ended.stderr or b"")
-            return ShellResult(output.decode("utf-8", "replace")[:MAX_BYTES], None, True)
         except OSError as error:
             return ShellResult(f"the sandbox could not run the command ({error})", 127, False)
-        output = (done.stdout + done.stderr)[:MAX_BYTES]
-        return ShellResult(output.decode("utf-8", "replace"), done.returncode, False)
+        try:
+            out, err = running.communicate(timeout=max(1, timeout))
+        except subprocess.TimeoutExpired as ended:
+            _end_group(running, switched=argv[0] == "sudo")
+            try:
+                out, err = running.communicate(timeout=5)
+            except subprocess.TimeoutExpired as still:
+                # A process that left the group holds the output open. The next stop ends it.
+                out, err = still.stdout or ended.stdout or b"", still.stderr or ended.stderr or b""
+                for pipe in (running.stdout, running.stderr):
+                    pipe.close()
+            return ShellResult((out + err).decode("utf-8", "replace")[:MAX_BYTES], None, True)
+        except BaseException:
+            _end_group(running, switched=argv[0] == "sudo")
+            raise
+        output = (out + err)[:MAX_BYTES]
+        return ShellResult(output.decode("utf-8", "replace"), running.returncode, False)
 
     def _argv(self, command: str) -> list[str]:
         limited = (
@@ -106,8 +122,9 @@ class SandboxShell:
         return ShellResult(line, 0, False)
 
     def end_runs(self, tokens, seconds, cancel=None, give_up=None):
-        """Commands here run in this process and end with it. Nothing is left on another machine."""
-        return {token: "gone" for token in tokens}
+        """End what commands left running. Commands here carry no token, so it is all or nothing."""
+        ended, _ = end_commands()
+        return {token: "gone" if ended else "left" for token in tokens}
 
     def _guest_paths(self, command: str) -> str:
         """The model is told /memory and /home/sandbox. Those names are folders of this life."""
@@ -176,21 +193,120 @@ class SandboxDesktop:
             log.write(f"{time.time():.0f} {what}\n")
 
 
-def stop_sandbox(life: Path) -> str:
-    """End the proxy and any browser of this life. Used by the emergency stop."""
-    record = root(life) / "run" / "proxy.pid"
-    ended = []
+def stop_sandbox(life: Path) -> tuple[bool, str]:
+    """End the proxy, then every process of the sandbox account: the model's commands, what they
+    left running, and its browser. True only when none is left."""
+    way_out, said = _end_proxy(proxy_record(life))
+    ended, commands = end_commands()
+    return way_out and ended, f"{said}; {commands}"
+
+
+def end_commands(seconds: float = 10.0) -> tuple[bool, str]:
+    """End every process of the sandbox account, and look that none is left.
+
+    A process can leave its group or session but not its account, so the account is what is
+    ended, whichever life it worked for. The sudo rule of setup-sandbox.sh allows sandbox-exec
+    as that account, so the signal is sent by the account itself; -1 is all of its processes
+    and no one else's."""
+    uid = _account()
+    if uid is None:
+        return False, ("there is no sandbox account (macos/setup-sandbox.sh makes it), so what the "
+                       "model's commands left running cannot be told from the owner's processes")
+    deadline, first = time.monotonic() + seconds, None
+    while True:
+        left = _processes_of(uid)
+        if left is None:
+            return False, "NOT KNOWN: the processes of the sandbox account could not be listed"
+        first = len(left) if first is None else first
+        if not left:
+            return True, f"{first} process(es) of the model's commands ended" if first else \
+                "no command of the model was running"
+        if time.monotonic() >= deadline:
+            return False, (f"NOT ENDED: {len(left)} process(es) of the sandbox account still run "
+                           f"({', '.join(map(str, left[:10]))}). To end them: "
+                           f"sudo pkill -KILL -u {USER}")
+        _signal_as_account("-1")
+        time.sleep(0.1)
+
+
+def _account() -> int | None:
+    try:
+        import pwd
+        return pwd.getpwnam(USER).pw_uid
+    except (ImportError, KeyError):
+        return None
+
+
+def _processes_of(uid: int) -> list[int] | None:
+    try:
+        done = subprocess.run(["/bin/ps", "-axo", "uid=,ruid=,pid=,stat="], capture_output=True,
+                              text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rows = [line.split() for line in done.stdout.splitlines()]
+    if done.returncode or not rows:
+        return None
+    return [int(row[2]) for row in rows
+            if len(row) == 4 and str(uid) in row[:2] and not row[3].startswith("Z")]
+
+
+def _signal_as_account(target: str) -> None:
+    """SIGKILL as the sandbox account. Whether it worked is looked at, not taken from here."""
+    try:
+        subprocess.run(
+            ["sudo", "-n", "-u", USER, "--", "/usr/bin/sandbox-exec", "-p",
+             "(version 1)(allow default)", "/bin/kill", "-KILL", "--", target],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _end_group(running: subprocess.Popen, switched: bool) -> None:
+    """End a command with all that is still in its group."""
+    if switched:
+        _signal_as_account(f"-{running.pid}")
+        return
+    try:
+        os.killpg(running.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _proxy_pid(record: Path) -> int | None:
+    """The proxy's id, only while that process is the proxy: the record outlives it, and the id
+    may be another program's by now."""
     try:
         pid = json.loads(record.read_text(encoding="utf-8")).get("pid")
-    except (OSError, ValueError):
-        pid = None
-    if isinstance(pid, int):
+    except (OSError, ValueError, AttributeError):
+        return None
+    if type(pid) is not int or pid < 2:
+        return None
+    try:
+        line = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)],
+                              capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return pid if "egress_proxy.py" in line else None
+
+
+def _end_proxy(record: Path) -> tuple[bool, str]:
+    pid = _proxy_pid(record)
+    if pid is None:
+        return True, "no sandbox proxy was running"
+    for sign in (signal.SIGTERM, signal.SIGKILL):
         try:
-            os.kill(pid, 15)
-            ended.append(str(pid))
-        except OSError:
+            os.kill(pid, sign)
+        except ProcessLookupError:
             pass
-    return "sandbox processes ended" if ended else "no sandbox proxy was running"
+        except OSError as error:
+            return False, f"the sandbox proxy could not be ended ({error})"
+        for _ in range(20):
+            if _proxy_pid(record) is None:
+                record.unlink(missing_ok=True)
+                return True, "the sandbox proxy ended"
+            time.sleep(0.1)
+    return False, f"NOT ENDED: the sandbox proxy (process {pid}) still runs"
 
 
 def _write_profile(life: Path, settings) -> None:
@@ -256,18 +372,42 @@ def _write_profile(life: Path, settings) -> None:
     )
 
 
+def carry_internet(life: Path) -> None:
+    """Write the switch the proxy obeys from what the owner chose for this run. A choice that
+    cannot be read is off. Under one lock, and read inside it, so the newest choice stays."""
+    machine = root(life)
+    machine.mkdir(parents=True, exist_ok=True)
+    with internet_switch._locked(machine):
+        try:
+            choice = internet_switch.wanted(life)
+            said = {"on": choice.on, "id": choice.id, "run": ""}
+        except ValueError:
+            said = {"on": False, "id": "", "run": ""}
+        internet_switch._write(internet_file(life), said)
+
+
+def proxy_carried(life: Path) -> tuple[bool, str] | None:
+    """(on, id) as the running proxy last carried it out; None while it has said nothing."""
+    try:
+        said = json.loads(proxy_answer(life).read_text(encoding="utf-8"))
+        return said["on"] is True, str(said["id"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def proxy_runs(life: Path) -> bool:
+    return _proxy_pid(proxy_record(life)) is not None
+
+
 def _ensure_proxy(life: Path) -> None:
     record = root(life) / "run" / "proxy.pid"
-    try:
-        pid = json.loads(record.read_text(encoding="utf-8")).get("pid")
-        if isinstance(pid, int):
-            os.kill(pid, 0)
-            return
-    except (OSError, ValueError):
-        pass
-    switch = root(life) / "internet.json"
-    if not switch.exists():
-        switch.write_text(json.dumps({"on": True, "id": "0" * 32, "run": ""}), encoding="utf-8")
+    # Before the proxy starts: a checkpoint load may have put an older switch file back.
+    carry_internet(life)
+    if _proxy_pid(record) is not None:
+        return
+    record.unlink(missing_ok=True)
+    proxy_answer(life).unlink(missing_ok=True)
+    switch = internet_file(life)
     log = root(life) / "logs" / "egress"
     log.mkdir(parents=True, exist_ok=True)
     subprocess.Popen(

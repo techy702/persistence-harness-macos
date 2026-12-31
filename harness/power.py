@@ -3210,7 +3210,8 @@ def emergency_stop(s: Settings, vm: Optional[VmPaths] = None, *,
 
 
     step("3. the model's machine", lambda: _under_lock(s, vm, lambda: freeze_machine(vm)))
-    if s.world == "sandbox":
+    # Settings that could not be read do not name the sandbox; its folder still does.
+    if s.world == "sandbox" or (s.data_dir.parent / "sandbox" / "sandbox.sb").is_file():
         from .sandbox_world import stop_sandbox
 
         step("3b. the sandbox", lambda: stop_sandbox(s.data_dir.parent))
